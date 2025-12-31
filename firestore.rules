@@ -1,0 +1,297 @@
+// ═══════════════════════════════════════════════════════════════════
+// FIRESTORE SECURITY RULES
+// Role-based access control for ERP system
+// ═══════════════════════════════════════════════════════════════════
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─────────────────────────────────────────────────────────────────
+    // Helper Functions
+    // ─────────────────────────────────────────────────────────────────
+
+    // Check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Get user document
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Check if user has a specific role
+    function hasRole(role) {
+      return isAuthenticated() && getUserData().roleName == role;
+    }
+
+    // Check if user is admin
+    function isAdmin() {
+      return hasRole('admin');
+    }
+
+    // Check if user is manager or admin
+    function isManagerOrAbove() {
+      let userData = getUserData();
+      return userData.roleName in ['admin', 'manager'];
+    }
+
+    // Check if user has specific permission
+    function hasPermission(permission) {
+      let userData = getUserData();
+      let roleData = get(/databases/$(database)/documents/roles/$(userData.roleId)).data;
+      return permission in roleData.permissions ||
+             (userData.customPermissions != null && permission in userData.customPermissions);
+    }
+
+    // Check if user owns the document
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+
+    // Validate that document is not being hard deleted
+    function isSoftDelete() {
+      return request.resource.data.isDeleted == true &&
+             request.resource.data.deletedAt != null &&
+             request.resource.data.deletedBy != null;
+    }
+
+    // Validate server timestamp
+    function isValidTimestamp(field) {
+      return request.resource.data[field] == request.time;
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // User & Role Management
+    // ─────────────────────────────────────────────────────────────────
+
+    match /users/{userId} {
+      allow read: if isAuthenticated() && (isOwner(userId) || hasPermission('settings:users'));
+      allow create: if isAdmin();
+      allow update: if isAdmin() || (isOwner(userId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['roleId', 'roleName', 'customPermissions', 'isActive']));
+      allow delete: if false; // Never hard delete users
+    }
+
+    match /roles/{roleId} {
+      allow read: if isAuthenticated();
+      allow write: if isAdmin() && resource.data.isSystemRole != true;
+    }
+
+    match /audit_logs/{logId} {
+      allow read: if hasPermission('settings:audit');
+      allow create: if isAuthenticated(); // Server creates these
+      allow update, delete: if false; // Immutable
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Vendor Management
+    // ─────────────────────────────────────────────────────────────────
+
+    match /vendors/{vendorId} {
+      allow read: if isAuthenticated() && hasPermission('vendors:view');
+      allow create: if hasPermission('vendors:create');
+      allow update: if hasPermission('vendors:edit') && !isSoftDelete() ||
+                       (hasPermission('vendors:delete') && isSoftDelete());
+      allow delete: if false; // Only soft deletes allowed
+
+      match /addresses/{addressId} {
+        allow read: if isAuthenticated() && hasPermission('vendors:view');
+        allow write: if hasPermission('vendors:edit');
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Client Management
+    // ─────────────────────────────────────────────────────────────────
+
+    match /clients/{clientId} {
+      allow read: if isAuthenticated() && hasPermission('clients:view');
+      allow create: if hasPermission('clients:create');
+      allow update: if hasPermission('clients:edit') && !isSoftDelete() ||
+                       (hasPermission('clients:delete') && isSoftDelete());
+      allow delete: if false;
+
+      match /addresses/{addressId} {
+        allow read: if isAuthenticated() && hasPermission('clients:view');
+        allow write: if hasPermission('clients:edit');
+      }
+    }
+
+    match /leads/{leadId} {
+      allow read: if isAuthenticated() && hasPermission('leads:view');
+      allow create: if hasPermission('leads:create');
+      allow update: if hasPermission('leads:edit');
+      allow delete: if false;
+
+      match /followups/{followupId} {
+        allow read: if hasPermission('leads:view');
+        allow create: if hasPermission('leads:edit');
+        allow update: if hasPermission('leads:edit');
+        allow delete: if false;
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Inventory Management
+    // ─────────────────────────────────────────────────────────────────
+
+    match /products/{productId} {
+      allow read: if isAuthenticated() && hasPermission('inventory:view');
+      allow create: if hasPermission('inventory:create');
+      allow update: if hasPermission('inventory:edit');
+      allow delete: if false;
+    }
+
+    match /product_categories/{categoryId} {
+      allow read: if isAuthenticated();
+      allow write: if hasPermission('inventory:edit');
+    }
+
+    // IMMUTABLE - Inventory movements can only be created, never updated or deleted
+    match /inventory_movements/{movementId} {
+      allow read: if isAuthenticated() && hasPermission('inventory:view');
+      allow create: if isAuthenticated(); // Created by server during transactions
+      allow update, delete: if false; // Immutable
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Ledgers (IMMUTABLE - Append Only)
+    // ─────────────────────────────────────────────────────────────────
+
+    match /vendor_ledgers/{entryId} {
+      allow read: if hasPermission('vendors:ledger');
+      allow create: if isAuthenticated(); // Server creates during transactions
+      allow update: if false; // Only voiding is allowed, handled by server
+      allow delete: if false;
+    }
+
+    match /client_ledgers/{entryId} {
+      allow read: if hasPermission('clients:ledger');
+      allow create: if isAuthenticated();
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Purchase Flow
+    // ─────────────────────────────────────────────────────────────────
+
+    match /purchase_orders/{poId} {
+      allow read: if hasPermission('purchase:view');
+      allow create: if hasPermission('purchase:create_po');
+      allow update: if hasPermission('purchase:edit') ||
+                       (hasPermission('purchase:approve_po') &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'approvedBy', 'approvedAt', 'updatedAt', 'updatedBy']));
+      allow delete: if false;
+
+      match /items/{itemId} {
+        allow read: if hasPermission('purchase:view');
+        allow write: if hasPermission('purchase:create_po') || hasPermission('purchase:edit');
+      }
+    }
+
+    match /purchase_invoices/{piId} {
+      allow read: if hasPermission('purchase:view');
+      allow create: if hasPermission('purchase:create_invoice');
+      allow update: if hasPermission('purchase:edit') && resource.data.isLedgerPosted != true;
+      allow delete: if false;
+
+      match /items/{itemId} {
+        allow read: if hasPermission('purchase:view');
+        allow write: if hasPermission('purchase:create_invoice');
+      }
+    }
+
+    match /debit_notes/{dnId} {
+      allow read: if hasPermission('credits:view');
+      allow create: if hasPermission('credits:create');
+      allow update: if hasPermission('credits:approve') && resource.data.status == 'draft';
+      allow delete: if false;
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Sales Flow
+    // ─────────────────────────────────────────────────────────────────
+
+    match /sales_orders/{soId} {
+      allow read: if hasPermission('sales:view');
+      allow create: if hasPermission('sales:create_order');
+      allow update: if hasPermission('sales:edit') ||
+                       (hasPermission('sales:approve_order') &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'approvedBy', 'approvedAt', 'updatedAt', 'updatedBy']));
+      allow delete: if false;
+
+      match /items/{itemId} {
+        allow read: if hasPermission('sales:view');
+        allow write: if hasPermission('sales:create_order') || hasPermission('sales:edit');
+      }
+    }
+
+    match /sales_invoices/{siId} {
+      allow read: if hasPermission('sales:view');
+      allow create: if hasPermission('sales:create_invoice');
+      allow update: if hasPermission('sales:edit') && resource.data.isLedgerPosted != true;
+      allow delete: if false;
+
+      match /items/{itemId} {
+        allow read: if hasPermission('sales:view');
+        allow write: if hasPermission('sales:create_invoice');
+      }
+    }
+
+    match /credit_notes/{cnId} {
+      allow read: if hasPermission('credits:view');
+      allow create: if hasPermission('credits:create');
+      allow update: if hasPermission('credits:approve') && resource.data.status == 'draft';
+      allow delete: if false;
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Payments
+    // ─────────────────────────────────────────────────────────────────
+
+    match /payments/{paymentId} {
+      allow read: if hasPermission('payments:view');
+      allow create: if hasPermission('payments:receive') || hasPermission('payments:make');
+      allow update: if hasPermission('payments:void') &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'voidedAt', 'voidedBy', 'voidReason']);
+      allow delete: if false;
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Reports & Analytics
+    // ─────────────────────────────────────────────────────────────────
+
+    match /daily_summaries/{summaryId} {
+      allow read: if hasPermission('reports:view');
+      allow write: if false; // Created by Cloud Functions only
+    }
+
+    match /monthly_summaries/{summaryId} {
+      allow read: if hasPermission('reports:view');
+      allow write: if false;
+    }
+
+    match /reports_snapshots/{snapshotId} {
+      allow read: if hasPermission('reports:view') &&
+                     resource.data.generatedBy == request.auth.uid;
+      allow create: if hasPermission('reports:export');
+      allow delete: if resource.data.generatedBy == request.auth.uid;
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // System Settings
+    // ─────────────────────────────────────────────────────────────────
+
+    match /system_settings/{settingId} {
+      allow read: if isAuthenticated();
+      allow write: if hasPermission('settings:edit');
+    }
+
+    match /sequences/{sequenceId} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated(); // Server manages sequences
+    }
+  }
+}

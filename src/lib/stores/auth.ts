@@ -14,6 +14,39 @@ import { doc, getDoc } from 'firebase/firestore';
 import { auth, db } from '$lib/firebase/config';
 import { COLLECTIONS } from '$lib/firebase/collections';
 import type { AuthUser, Permission, User } from '$lib/types';
+import { browser } from '$app/environment';
+
+// ─────────────────────────────────────────────────────────────────────
+// Dev Admin (Hardcoded for development/testing)
+// ─────────────────────────────────────────────────────────────────────
+
+const DEV_ADMIN_EMAIL = 'admin@admin.com';
+const DEV_ADMIN_PASSWORD = 'admin123';
+const DEV_SESSION_KEY = 'erp_dev_session';
+
+const DEV_ADMIN_USER: AuthUser = {
+	id: 'dev-admin-001',
+	uid: 'dev-admin-001',
+	email: DEV_ADMIN_EMAIL,
+	displayName: 'Super Admin',
+	photoURL: undefined,
+	roleId: 'admin',
+	roleName: 'Admin',
+	permissions: [
+		'dashboard:view',
+		'vendors:view', 'vendors:create', 'vendors:edit', 'vendors:delete', 'vendors:ledger',
+		'clients:view', 'clients:create', 'clients:edit', 'clients:delete', 'clients:ledger', 'clients:credit_limit',
+		'inventory:view', 'inventory:create', 'inventory:edit', 'inventory:delete', 'inventory:adjustment', 'inventory:transfer',
+		'purchase:view', 'purchase:create_po', 'purchase:approve_po', 'purchase:create_invoice', 'purchase:edit', 'purchase:cancel',
+		'sales:view', 'sales:create_order', 'sales:approve_order', 'sales:create_invoice', 'sales:edit', 'sales:cancel', 'sales:discount',
+		'payments:view', 'payments:receive', 'payments:make', 'payments:void',
+		'credits:view', 'credits:create', 'credits:approve',
+		'leads:view', 'leads:create', 'leads:edit', 'leads:convert', 'leads:assign',
+		'reports:view', 'reports:export', 'reports:financial',
+		'settings:view', 'settings:edit', 'settings:users', 'settings:roles', 'settings:audit'
+	],
+	isActive: true
+};
 
 // ─────────────────────────────────────────────────────────────────────
 // Types
@@ -24,6 +57,7 @@ interface AuthState {
 	isLoading: boolean;
 	isInitialized: boolean;
 	error: string | null;
+	isDevSession: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -35,13 +69,38 @@ function createAuthStore() {
 		user: null,
 		isLoading: true,
 		isInitialized: false,
-		error: null
+		error: null,
+		isDevSession: false
 	});
 
 	let unsubscribeAuth: (() => void) | null = null;
 
+	// Check for existing dev session
+	function checkDevSession(): boolean {
+		if (!browser) return false;
+		try {
+			const session = localStorage.getItem(DEV_SESSION_KEY);
+			return session === 'true';
+		} catch {
+			return false;
+		}
+	}
+
 	// Initialize auth listener
 	function init() {
+		// Check for dev session first
+		if (checkDevSession()) {
+			update((state) => ({
+				...state,
+				user: DEV_ADMIN_USER,
+				isLoading: false,
+				isInitialized: true,
+				error: null,
+				isDevSession: true
+			}));
+			return;
+		}
+
 		if (unsubscribeAuth) return;
 
 		unsubscribeAuth = onAuthStateChanged(auth, async (firebaseUser) => {
@@ -53,7 +112,8 @@ function createAuthStore() {
 						user: authUser,
 						isLoading: false,
 						isInitialized: true,
-						error: null
+						error: null,
+						isDevSession: false
 					}));
 				} catch (err) {
 					console.error('Error fetching user data:', err);
@@ -62,7 +122,8 @@ function createAuthStore() {
 						user: null,
 						isLoading: false,
 						isInitialized: true,
-						error: 'Failed to load user data'
+						error: 'Failed to load user data',
+						isDevSession: false
 					}));
 				}
 			} else {
@@ -71,7 +132,8 @@ function createAuthStore() {
 					user: null,
 					isLoading: false,
 					isInitialized: true,
-					error: null
+					error: null,
+					isDevSession: false
 				}));
 			}
 		});
@@ -118,6 +180,22 @@ function createAuthStore() {
 	async function signIn(email: string, password: string): Promise<void> {
 		update((state) => ({ ...state, isLoading: true, error: null }));
 
+		// Check for dev admin credentials first
+		if (email === DEV_ADMIN_EMAIL && password === DEV_ADMIN_PASSWORD) {
+			if (browser) {
+				localStorage.setItem(DEV_SESSION_KEY, 'true');
+			}
+			update((state) => ({
+				...state,
+				user: DEV_ADMIN_USER,
+				isLoading: false,
+				isInitialized: true,
+				error: null,
+				isDevSession: true
+			}));
+			return;
+		}
+
 		try {
 			await signInWithEmailAndPassword(auth, email, password);
 		} catch (err: unknown) {
@@ -144,6 +222,24 @@ function createAuthStore() {
 	// Sign out
 	async function signOut(): Promise<void> {
 		update((state) => ({ ...state, isLoading: true }));
+
+		// Clear dev session if exists
+		if (browser) {
+			localStorage.removeItem(DEV_SESSION_KEY);
+		}
+
+		const state = get({ subscribe });
+		if (state.isDevSession) {
+			update((s) => ({
+				...s,
+				user: null,
+				isLoading: false,
+				isDevSession: false,
+				error: null
+			}));
+			return;
+		}
+
 		try {
 			await firebaseSignOut(auth);
 		} catch {
